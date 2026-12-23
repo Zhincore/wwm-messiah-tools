@@ -16,8 +16,34 @@ directory's files in their place (for example, symlinks). In the one comparison 
 and `gpu_table_data` decoded to the same rows either way.
 
 ## Container
-All files are `0xDEADBEEF` containers of independently compressed blocks. Each block has a 9-byte
-header followed by a zstd frame (see `Container` in `tools/wwm/tables.py`).
+All files are `0xDEADBEEF` containers of independently compressed blocks (see `Container` in
+`tools/wwm/tables.py`). `end_offsets` are relative to the first block.
+
+```
+v1   u32 magic, u32 1, u32 count, u32 reserved, u32 end_offsets[count], blocks
+v2   u32 magic, u32 2, u32 flags, [flags & 2: u32 dict_size, dict_size bytes],
+     u32 count, u32 reserved, u32 end_offsets[count], blocks
+block   u8 type, u32 stored_size, u32 raw_size, zstd frame
+```
+
+### Version 2 (Steam global build, 10 Dec 2026)
+The store moved to `Package/HD/<region>/v2/` (and `LocalData/Patch/HD/<region>/v2/`) with header
+version 2. Seen: `flags` 4 on `MANIFEST` (one block, type 4, plain zstd, still decodes; 127,784 tables),
+`flags` 6 on the other 56 files (`index*`, `data*`, locale; all blocks type 5 in the four files walked).
+
+In a `flags` 6 file each frame declares a zstd `dict_id` (one id per file) and needs the file's
+dictionary, the `dict_size` bytes after the header (65,536 in most files, less in small ones). The
+dictionary is stored **encrypted**: the bytes are a standard zstd dictionary (`37 a4 30 ec`, then the
+`dict_id`) XORed with a keystream that is the same in every file and not periodic.
+
+- Evidence: `blob[4:8] ^ dict_id` is `d9 d3 72 38` in every file checked; with the dictionary magic the
+  keystream starts `36 89 40 07 d9 d3 72 38`. Bytes at equal offsets of two files' blobs match far more
+  often than 1/256 over the whole length (shared keystream, structured plaintext).
+- Not the generator: AES (ECB/CTR/OFB/CFB/CBC), RC4, ChaCha20, Salsa20 with the EZST key or the
+  `HEX_` XOR key, common 32-bit LCGs, xorshift32. The eight known bytes do not occur in the files of
+  `Engine/Binaries/Win64r/`.
+- **Open:** the keystream. Until it is known, `wwm-tables` and `wwm-data` stop with an error on these
+  blocks, and `--patch-field` refuses version 2 files.
 
 ## MANIFEST
 Payload header: `u16 v1, u16 v2, u32 unk, u32 n_tables, u32 n_shards, u32 n_extern, u32 n_other`.

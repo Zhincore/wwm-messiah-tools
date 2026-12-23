@@ -178,6 +178,42 @@ def test_hd_container_rewrite_roundtrip(tmp_path):
     assert c2.block(1) == b"replacement-" + b"Z" * 900
 
 
+def _hd_v2(blocks, dict_blob=b""):
+    """A version 2 container: flags 4, bit 1 set when a dictionary blob follows the header."""
+    ends, acc = [], 0
+    for b in blocks:
+        acc += len(b)
+        ends.append(acc)
+    head = struct.pack("<III", 0xDEADBEEF, 2, 6 if dict_blob else 4)
+    if dict_blob:
+        head += struct.pack("<I", len(dict_blob)) + dict_blob
+    return head + struct.pack(f"<II{len(ends)}I", len(ends), 0, *ends) + b"".join(blocks)
+
+
+def test_hd_container_v2(tmp_path):
+    import zstandard
+    from wwm import tables
+    payloads = [b"first", b"second-block" * 20]
+    plain = tmp_path / "MANIFEST"
+    plain.write_bytes(_hd_v2([bytes(9) + codecs.zstd_frame(p) for p in payloads]))
+    c = tables.Container(plain)
+    assert c.header.version == 2 and [c.block(i) for i in range(len(c))] == payloads
+
+    zdict = zstandard.train_dictionary(2048, [f"row {i} value {i * 7} ".encode() * 6 for i in range(400)])
+    frame = zstandard.ZstdCompressor(dict_data=zdict, write_dict_id=True).compress(b"row 5 value 35 " * 4)
+    blob = bytes(b ^ 0x5A for b in zdict.as_bytes())
+    path = tmp_path / "data1"
+    path.write_bytes(_hd_v2([b"\x05" + struct.pack("<II", len(frame), 60) + frame], blob))
+    d = tables.Container(path)
+    assert len(d) == 1 and d.header.dict_blob == blob
+    with pytest.raises(tables.EncryptedDictError):
+        d.block(0)
+    with pytest.raises(ValueError, match="version 2"):
+        tables.read_container(path)
+    with pytest.raises(ValueError, match="version 2"):
+        tables.write_container(path, (tables.HD_MAGIC, 2, 0), [])
+
+
 # ---- LocalDB hotfix patch (auto-run loader) ----
 
 def test_hotfix_patch_prepend_and_revert(tmp_path):

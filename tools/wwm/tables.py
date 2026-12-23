@@ -4,8 +4,12 @@ Read the HD store (Package/HD/<region>/: MANIFEST, data{n}, index{n}) that holds
 binary data tables ("MTable" tables such as chat_emotion_frame_data).
 
 Layout:
-  container  u32 magic 0xDEADBEEF, u32 version, u32 count, u32 reserved, u32 end_offsets[count]
-             (relative to the data region); block = 9-byte header + zstd frame
+  container  v1: u32 magic 0xDEADBEEF, u32 1, u32 count, u32 reserved, u32 end_offsets[count]
+             v2: u32 magic, u32 2, u32 flags, [flags & 2: u32 dict_size, dict_size bytes], u32 count,
+                 u32 reserved, u32 end_offsets[count]
+             end_offsets are relative to the data region; block = 9-byte header (u8 type, u32 stored
+             size, u32 raw size) + zstd frame. A v2 dict is the zstd dictionary of the file's frames,
+             stored encrypted (fixed XOR keystream, key unknown): such blocks cannot be decoded yet.
   MANIFEST   same magic + one zstd frame. Payload: u16 v1, u16 v2, u32 unk, u32 n_tables, u32 n_shards,
              u32 n_extern, u32 n_other; three string pools (u16 len + bytes, 8-aligned): table names,
              extern names, other names; n_tables records of 8 x u32:
@@ -56,10 +60,15 @@ from pathlib import Path
 import zstandard
 
 HD_MAGIC = 0xDEADBEEF
+V2_HAS_DICT = 2
 NONE = 0xFFFFFFFF
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 BLOCK_CACHE = 64
 LOCALE_CACHE = 1024
+
+
+class EncryptedDictError(ValueError):
+    """A block needs its file's zstd dictionary, which store version 2 keeps encrypted."""
 
 
 def zstd(data: bytes) -> bytes:
@@ -67,6 +76,35 @@ def zstd(data: bytes) -> bytes:
     if i < 0:
         raise ValueError("no zstd frame")
     return zstandard.ZstdDecompressor().decompressobj().decompress(data[i:])
+
+
+@dataclass(frozen=True, slots=True)
+class Header:
+    """Container header: block end offsets are relative to `base`."""
+    version: int
+    reserved: int
+    ends: tuple[int, ...]
+    base: int
+    dict_blob: bytes  # v2: the encrypted zstd dictionary, b"" when the file has none
+
+
+def parse_header(buf, name: object = "container") -> Header:
+    magic, version = struct.unpack_from("<II", buf, 0)
+    if magic != HD_MAGIC:
+        raise ValueError(f"{name}: bad magic")
+    pos, dict_blob = 8, b""
+    if version == 2:
+        flags = struct.unpack_from("<I", buf, 8)[0]
+        pos = 12
+        if flags & V2_HAS_DICT:
+            size = struct.unpack_from("<I", buf, 12)[0]
+            dict_blob = bytes(buf[16 : 16 + size])
+            pos = 16 + size
+    elif version != 1:
+        raise ValueError(f"{name}: unsupported container version {version}")
+    count, reserved = struct.unpack_from("<II", buf, pos)
+    ends = struct.unpack_from(f"<{count}I", buf, pos + 8)
+    return Header(version, reserved, ends, pos + 8 + 4 * count, dict_blob)
 
 
 # ---------------------------------------------------------------- manifest
@@ -124,20 +162,23 @@ class Container:
     """One index/data file, mmapped; blocks are decompressed on demand."""
 
     def __init__(self, path: Path):
+        self.path = path
         self._f = open(path, "rb")
         self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
-        magic, _, count, _ = struct.unpack_from("<IIII", self._mm, 0)
-        if magic != HD_MAGIC:
-            raise ValueError(f"{path}: bad magic")
-        self._ends = struct.unpack_from(f"<{count}I", self._mm, 16)
-        self._base = 16 + 4 * count
+        self.header = parse_header(self._mm, path)
+        self._ends = self.header.ends
+        self._base = self.header.base
 
     def __len__(self) -> int:
         return len(self._ends)
 
     def block(self, index: int) -> bytes:
         start = self._base + (self._ends[index - 1] if index else 0)
-        return zstd(self._mm[start + 9 : self._base + self._ends[index]])
+        frame = self._mm[start + 9 : self._base + self._ends[index]]
+        if self.header.dict_blob and zstandard.get_frame_parameters(frame).dict_id:
+            raise EncryptedDictError(f"{self.path}: block {index} needs the file's zstd dictionary, "
+                                     "which is encrypted in store version 2 (key unknown)")
+        return zstd(frame)
 
 
 class Store:
@@ -345,20 +386,20 @@ def string_cell_span(seg: bytes, fields: list[str], field: str) -> tuple[int, in
 
 
 def read_container(path: Path) -> tuple[tuple[int, int, int], list[bytes]]:
-    """(magic, version, reserved), stored block bytes[] of a container file."""
+    """(magic, version, reserved), stored block bytes[] of a version 1 container file."""
     data = path.read_bytes()
-    magic, version, count, reserved = struct.unpack_from("<IIII", data, 0)
-    if magic != HD_MAGIC:
-        raise ValueError(f"{path}: bad magic")
-    ends = struct.unpack_from(f"<{count}I", data, 16)
-    base = 16 + 4 * count
-    blocks = [data[base + (ends[i - 1] if i else 0) : base + ends[i]] for i in range(count)]
-    return (magic, version, reserved), blocks
+    h = parse_header(data, path)
+    if h.version != 1:
+        raise ValueError(f"{path}: rewriting container version {h.version} is not supported")
+    blocks = [data[h.base + (h.ends[i - 1] if i else 0) : h.base + h.ends[i]] for i in range(len(h.ends))]
+    return (HD_MAGIC, h.version, h.reserved), blocks
 
 
 def write_container(path: Path, header: tuple[int, int, int], blocks: list[bytes]) -> None:
-    """Write a container, recomputing end_offsets. Block count/order unchanged keeps shard refs valid."""
+    """Write a version 1 container, recomputing end_offsets. Block count/order unchanged keeps shard refs valid."""
     magic, version, reserved = header
+    if version != 1:
+        raise ValueError(f"{path}: writing container version {version} is not supported")
     ends, acc = [], 0
     for b in blocks:
         acc += len(b)
@@ -465,6 +506,13 @@ def out_path(root: Path, name: str) -> Path:
 
 
 def main() -> None:
+    try:
+        _main()
+    except EncryptedDictError as e:
+        sys.exit(str(e))
+
+
+def _main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("hd_dir")
     ap.add_argument("--list", nargs="?", const=".", metavar="REGEX")
@@ -534,6 +582,8 @@ def main() -> None:
             for i, t in enumerate(picked, 1):
                 try:
                     res = store.table(t.name)
+                except EncryptedDictError:
+                    raise
                 except Exception as e:
                     w.writerow([t.name, hex(t.kind), t.rows, -1, str(e), ""])
                     continue

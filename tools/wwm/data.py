@@ -14,8 +14,10 @@ Game-data exports from the HD data tables (read-only). Re-run after each game pa
 from __future__ import annotations
 
 import argparse
+import sys
 
 from . import datasets, formula, gamedata, tuning
+from .tables import EncryptedDictError
 
 
 def main() -> int:
@@ -24,7 +26,11 @@ def main() -> int:
     for module in (datasets, gamedata, tuning, formula):
         module.add_parser(sub)
     args = ap.parse_args()
-    return args.run(args)
+    try:
+        return args.run(args)
+    except EncryptedDictError as e:
+        print(e, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
